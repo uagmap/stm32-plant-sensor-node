@@ -1,7 +1,7 @@
 # STM32 Plant Environment Sensor Node
 
 Learning FreeRTOS by building a small plant/environment node on **Nucleo-F411RE**.
-Right now it’s still bare-metal HAL: SHT40 and BH1750 on one I2C bus, on-board button + LED, UART as a stand-in for a future 1602 LCD.
+Two tasks: one owns I2C (SHT40 + BH1750), the other owns the button, LED, and UART pages (stand-in for a future 1602 LCD).
 
 ## Pinout
 
@@ -55,3 +55,7 @@ LIVE CLIMATE → LIVE AIR → LIVE SOIL → STATUS → MAINT → …
 - Fast blinking — generic (multiple) sensor error
 
 Heater readings are not ambient-accurate while the sensor is hot.
+
+## Next
+
+Pass samples between the sensor and UI tasks with a queue, instead of shared globals. A mutex only if a second task needs the I2C bus.

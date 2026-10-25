@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "cmsis_os.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -70,6 +71,20 @@ I2C_HandleTypeDef hi2c1;
 
 UART_HandleTypeDef huart2;
 
+/* Definitions for sensorTask */
+osThreadId_t sensorTaskHandle;
+const osThreadAttr_t sensorTask_attributes = {
+  .name = "sensorTask",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+/* Definitions for uiTask */
+osThreadId_t uiTaskHandle;
+const osThreadAttr_t uiTask_attributes = {
+  .name = "uiTask",
+  .stack_size = 256 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
 /* USER CODE BEGIN PV */
 static node_status_t node_status = NODE_BOOT;
 static ui_page_t ui_page = PAGE_LIVE_CLIMATE;
@@ -82,6 +97,8 @@ static volatile uint8_t btn_press_armed = 0;
 static volatile uint8_t btn_long_fired = 0;
 static volatile uint32_t btn_press_start_ms = 0;
 static volatile uint32_t btn_last_edge_ms = 0;
+
+static volatile bool heater_request = false;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -89,6 +106,9 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_I2C1_Init(void);
+void StartSensorTask(void *argument);
+void StartUiTask(void *argument);
+
 /* USER CODE BEGIN PFP */
 /* USER CODE END PFP */
 
@@ -294,7 +314,6 @@ static void ui_show_page(void)
 static void ui_short_press(void)
 {
 	ui_page = (ui_page_t)(((unsigned)ui_page + 1U) % UI_PAGE_COUNT);
-	ui_show_page();
 }
 
 static void ui_heater_once(sht40_sample_t *sample)
@@ -318,7 +337,6 @@ static void ui_heater_once(sht40_sample_t *sample)
 		node_status = NODE_SHT40_ERROR;
 		last_sht40_status = rch;
 		ui_page = PAGE_STATUS;
-		ui_show_page();
 		snprintf(line, sizeof(line),
 		             "SHT40 error: %s\r\n", sht40_status_str(rch));
 		uart_write(line);
@@ -326,7 +344,7 @@ static void ui_heater_once(sht40_sample_t *sample)
 }
 
 /* Must come after ui_short_press / ui_heater_once (or declare prototypes above). */
-static void button_ui_process(uint32_t now, sht40_sample_t *sample)
+static void button_ui_process(uint32_t now)
 {
 	if (btn_press_armed == 0U)
 		return;
@@ -339,7 +357,7 @@ static void button_ui_process(uint32_t now, sht40_sample_t *sample)
 		{
 			btn_long_fired = 1U;
 			if (ui_page == PAGE_MAINTENANCE)
-				ui_heater_once(sample);
+				heater_request = true;
 		}
 		return;
 	}
@@ -354,6 +372,67 @@ static void button_ui_process(uint32_t now, sht40_sample_t *sample)
 
 	ui_short_press();
 }
+
+void sensor_poll(void)
+{
+	static uint32_t last_sensor_ms = 0;
+	static sht40_sample_t sample = {0};
+	static bh1750_sample_t light = {0};
+
+	uint32_t now = HAL_GetTick();
+
+	if (heater_request)
+	{
+	 heater_request = false;
+	 ui_heater_once(&sample);
+	}
+
+	if ((now - last_sensor_ms) < 1000)
+		return;
+
+	last_sensor_ms = now;
+	sht40_status_t sht40_rc = sht40_read_normal_sample(&sample);
+	bh1750_status_t bh1750_rc = bh1750_read_sample(&light);
+
+	last_sht40_status = sht40_rc;
+	last_bh1750_status = bh1750_rc;
+
+	node_status_t prev = node_status;
+
+	if (sht40_rc == SHT40_OK) sht40_latest_ok = sample;
+	if (bh1750_rc == BH1750_OK) bh1750_latest_ok = light;
+
+	if ((sht40_rc != SHT40_OK) && (bh1750_rc != BH1750_OK))
+	  node_status = NODE_SENSOR_ERROR;
+	else if (sht40_rc != SHT40_OK)
+	  node_status = NODE_SHT40_ERROR;
+	else if (bh1750_rc != BH1750_OK)
+	  node_status = NODE_BH1750_ERROR;
+	else
+	  node_status = NODE_OK;
+
+	if (node_status != NODE_OK && (prev != node_status || ui_page != PAGE_STATUS))
+	  ui_page = PAGE_STATUS;
+}
+
+void ui_poll(void)
+{
+	static uint32_t last_draw_ms = 0;
+	static ui_page_t last_page = PAGE_LIVE_CLIMATE;
+
+	uint32_t now = HAL_GetTick();
+
+	led_status_update(now);
+	button_ui_process(now);
+
+	if (ui_page != last_page || (now - last_draw_ms) >= 1000U)
+	{
+		last_page = ui_page;
+		last_draw_ms = now;
+		ui_show_page();
+	}
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -396,53 +475,54 @@ int main(void)
   node_status = NODE_OK;
   /* USER CODE END 2 */
 
+  /* Init scheduler */
+  osKernelInitialize();
+
+  /* USER CODE BEGIN RTOS_MUTEX */
+  /* add mutexes, ... */
+  /* USER CODE END RTOS_MUTEX */
+
+  /* USER CODE BEGIN RTOS_SEMAPHORES */
+  /* add semaphores, ... */
+  /* USER CODE END RTOS_SEMAPHORES */
+
+  /* USER CODE BEGIN RTOS_TIMERS */
+  /* start timers, add new ones, ... */
+  /* USER CODE END RTOS_TIMERS */
+
+  /* USER CODE BEGIN RTOS_QUEUES */
+  /* add queues, ... */
+  /* USER CODE END RTOS_QUEUES */
+
+  /* Create the thread(s) */
+  /* creation of sensorTask */
+  sensorTaskHandle = osThreadNew(StartSensorTask, NULL, &sensorTask_attributes);
+
+  /* creation of uiTask */
+  uiTaskHandle = osThreadNew(StartUiTask, NULL, &uiTask_attributes);
+
+  /* USER CODE BEGIN RTOS_THREADS */
+  /* add threads, ... */
+  /* USER CODE END RTOS_THREADS */
+
+  /* USER CODE BEGIN RTOS_EVENTS */
+  /* add events, ... */
+  /* USER CODE END RTOS_EVENTS */
+
+  /* Start scheduler */
+  osKernelStart();
+
+  /* We should never get here as control is now taken by the scheduler */
+
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  uint32_t last_sensor_ms = 0;
-  sht40_sample_t sample = {0};
-  bh1750_sample_t light = {0};
   while (1)
   {
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  uint32_t now = HAL_GetTick();
-	  led_status_update(now);
-	  button_ui_process(now, &sample);
-
-	  if ((now - last_sensor_ms) >= 1000)
-	  {
-		  last_sensor_ms = now;
-
-		  sht40_status_t sht40_rc = sht40_read_normal_sample(&sample);
-		  bh1750_status_t bh1750_rc = bh1750_read_sample(&light);
-
-		  last_sht40_status = sht40_rc;
-		  last_bh1750_status = bh1750_rc;
-
-		  node_status_t prev = node_status;
-
-		  if (sht40_rc == SHT40_OK) sht40_latest_ok = sample;
-		  if (bh1750_rc == BH1750_OK) bh1750_latest_ok = light;
-
-		  if ((sht40_rc != SHT40_OK) && (bh1750_rc != BH1750_OK))
-			  node_status = NODE_SENSOR_ERROR;
-		  else if (sht40_rc != SHT40_OK)
-			  node_status = NODE_SHT40_ERROR;
-		  else if (bh1750_rc != BH1750_OK)
-			  node_status = NODE_BH1750_ERROR;
-		  else
-			  node_status = NODE_OK;
-
-		  if (node_status != NODE_OK && (prev != node_status || ui_page != PAGE_STATUS))
-			  ui_page = PAGE_STATUS;
-
-		  ui_show_page();
-
-
-	  }
-  }
   /* USER CODE END 3 */
+  }
 }
 
 /**
@@ -576,6 +656,9 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
+
   /*Configure GPIO pin : PC13 */
   GPIO_InitStruct.Pin = GPIO_PIN_13;
   GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
@@ -590,7 +673,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(LD2_GPIO_Port, &GPIO_InitStruct);
 
   /* EXTI interrupt init*/
-  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 0, 0);
+  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
@@ -613,6 +696,66 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_pin)
 	btn_long_fired = 0U;
 }
 /* USER CODE END 4 */
+
+/* USER CODE BEGIN Header_StartSensorTask */
+/**
+  * @brief  Function implementing the sensorTask thread.
+  * @param  argument: Not used
+  * @retval None
+  */
+/* USER CODE END Header_StartSensorTask */
+void StartSensorTask(void *argument)
+{
+  /* USER CODE BEGIN 5 */
+  /* Infinite loop */
+  for(;;)
+  {
+    sensor_poll();
+    osDelay(1);
+  }
+  /* USER CODE END 5 */
+}
+
+/* USER CODE BEGIN Header_StartUiTask */
+/**
+* @brief Function implementing the uiTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartUiTask */
+void StartUiTask(void *argument)
+{
+  /* USER CODE BEGIN StartUiTask */
+  /* Infinite loop */
+  for(;;)
+  {
+	  ui_poll();
+	  osDelay(1);
+  }
+  /* USER CODE END StartUiTask */
+}
+
+/**
+  * @brief  Period elapsed callback in non blocking mode
+  * @note   This function is called  when TIM11 interrupt took place, inside
+  * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
+  * a global variable "uwTick" used as application time base.
+  * @param  htim : TIM handle
+  * @retval None
+  */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  /* USER CODE BEGIN Callback 0 */
+
+  /* USER CODE END Callback 0 */
+  if (htim->Instance == TIM11)
+  {
+    HAL_IncTick();
+  }
+  /* USER CODE BEGIN Callback 1 */
+
+  /* USER CODE END Callback 1 */
+}
 
 /**
   * @brief  This function is executed in case of error occurrence.

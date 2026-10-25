@@ -8,6 +8,7 @@
 
 #include "main.h"
 #include "bh1750.h"
+#include "cmsis_os.h"
 
 extern I2C_HandleTypeDef hi2c1;
 
@@ -38,10 +39,7 @@ static bh1750_status_t bh1750_measure(uint8_t cmd, uint32_t wait_ms, float *lux)
 			return BH1750_ERR_I2C;
 		}
 
-	uint32_t start = HAL_GetTick();
-	while ((HAL_GetTick() - start) < wait_ms)
-	{
-	}
+	osDelay(wait_ms);
 
 	if (HAL_I2C_Master_Receive(&hi2c1, (uint16_t)(BH1750_ADDR << 1), data, 2, 100) != HAL_OK)
 		{
