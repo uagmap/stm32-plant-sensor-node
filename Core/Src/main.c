@@ -49,6 +49,15 @@ typedef enum
 	PAGE_STATUS,
 	PAGE_MAINTENANCE
 } ui_page_t;
+
+typedef struct
+{
+	sht40_sample_t 		climate; //last good sht40 sample
+	bh1750_sample_t 	light;	//last good bh1750 sample
+	node_status_t 		node_status;
+	sht40_status_t 		last_sht40_status;
+	bh1750_status_t 	last_bh1750_status;
+} sensor_msg_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -85,13 +94,15 @@ const osThreadAttr_t uiTask_attributes = {
   .stack_size = 256 * 4,
   .priority = (osPriority_t) osPriorityNormal,
 };
+/* Definitions for sensorQueue */
+osMessageQueueId_t sensorQueueHandle;
+const osMessageQueueAttr_t sensorQueue_attributes = {
+  .name = "sensorQueue"
+};
 /* USER CODE BEGIN PV */
-static node_status_t node_status = NODE_BOOT;
 static ui_page_t ui_page = PAGE_LIVE_CLIMATE;
 static sht40_sample_t sht40_latest_ok = {0};
-static sht40_status_t last_sht40_status = SHT40_OK; /* last read result (ok or error) */
 static bh1750_sample_t bh1750_latest_ok = {0};
-static bh1750_status_t last_bh1750_status = BH1750_OK;
 
 static volatile uint8_t btn_press_armed = 0;
 static volatile uint8_t btn_long_fired = 0;
@@ -99,6 +110,8 @@ static volatile uint32_t btn_press_start_ms = 0;
 static volatile uint32_t btn_last_edge_ms = 0;
 
 static volatile bool heater_request = false;
+
+static sensor_msg_t ui_latest = {0}; // NODE_BOOT status with zero readings
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -155,7 +168,7 @@ static void register_led_off(void)
 
 static void led_status_update(uint32_t now)
 {
-	switch(node_status)
+	switch(ui_latest.node_status)
 	{
 	case NODE_BOOT:
 		register_led_on();
@@ -267,12 +280,12 @@ static void ui_show_page(void)
 	case PAGE_LIVE_CLIMATE:
 		snprintf(title, sizeof(title), "LIVE CLIMATE");
 		snprintf(data, sizeof(data), "%4.1fC   %4.1f%%RH",
-				sht40_latest_ok.temp_c, sht40_latest_ok.rh_pct);
+				ui_latest.climate.temp_c, ui_latest.climate.rh_pct);
 		break;
 
 	case PAGE_LIVE_AIR:
 		snprintf(title, sizeof(title), "LIVE AIR");
-		snprintf(data, sizeof(data), "Lx %4.1f  CO2 --", bh1750_latest_ok.lux);
+		snprintf(data, sizeof(data), "Lx %4.1f  CO2 --", ui_latest.light.lux);
 		break;
 
 	case PAGE_LIVE_SOIL:
@@ -282,17 +295,17 @@ static void ui_show_page(void)
 
 	case PAGE_STATUS:
 		snprintf(title, sizeof(title), "STATUS");
-		if (node_status == NODE_OK)
+		if (ui_latest.node_status == NODE_OK)
 			snprintf(data, sizeof(data), "OK");
-		else if (node_status == NODE_SHT40_ERROR)
+		else if (ui_latest.node_status == NODE_SHT40_ERROR)
 			snprintf(data, sizeof(data), "SHT40 ERR %-3s",
-					sht40_status_str(last_sht40_status));
-		else if (node_status == NODE_BH1750_ERROR)
+					sht40_status_str(ui_latest.last_sht40_status));
+		else if (ui_latest.node_status == NODE_BH1750_ERROR)
 				snprintf(data, sizeof(data), "BH1750 ERR %-3s",
-						bh1750_status_str(last_bh1750_status));
-		else if (node_status == NODE_SENSOR_ERROR)
+						bh1750_status_str(ui_latest.last_bh1750_status));
+		else if (ui_latest.node_status == NODE_SENSOR_ERROR)
 			snprintf(data, sizeof(data), "ERR MULTI SENSOR");
-		else if (node_status == NODE_LOG_ERROR)
+		else if (ui_latest.node_status == NODE_LOG_ERROR)
 			snprintf(data, sizeof(data), "ERR LOG");
 		else
 			snprintf(data, sizeof(data), "BOOT");
@@ -316,31 +329,26 @@ static void ui_short_press(void)
 	ui_page = (ui_page_t)(((unsigned)ui_page + 1U) % UI_PAGE_COUNT);
 }
 
+static void sensor_send(const sensor_msg_t *msg)
+{
+	(void)osMessageQueuePut(sensorQueueHandle, msg, 0U, 0U);
+}
+
 static void ui_heater_once(sht40_sample_t *sample)
 {
-	char line[48];
 	sht40_status_t rch = sht40_read_heater_sample(sample);
+	sensor_msg_t msg = {0};
 
 	if (rch == SHT40_OK)
-	{
-		node_status = NODE_OK;
-		last_sht40_status = SHT40_OK;
 		sht40_latest_ok = *sample;
-		snprintf(line, sizeof(line),
-				 "[heater] %4.1fC %4.1f%%RH\r\n",
-				 sample->temp_c,
-				 sample->rh_pct);
-		uart_write(line);
-	}
-	else
-	{
-		node_status = NODE_SHT40_ERROR;
-		last_sht40_status = rch;
-		ui_page = PAGE_STATUS;
-		snprintf(line, sizeof(line),
-		             "SHT40 error: %s\r\n", sht40_status_str(rch));
-		uart_write(line);
-	}
+
+	msg.climate = sht40_latest_ok;
+	msg.light = bh1750_latest_ok; // still need to pass full snapshot so need to feed stale bh1750 here
+	msg.last_sht40_status = rch;
+	msg.last_bh1750_status = bh1750_latest_ok.status;
+	msg.node_status = (rch != SHT40_OK) ? NODE_SHT40_ERROR : NODE_OK;
+
+	sensor_send(&msg);
 }
 
 /* Must come after ui_short_press / ui_heater_once (or declare prototypes above). */
@@ -376,7 +384,7 @@ static void button_ui_process(uint32_t now)
 void sensor_poll(void)
 {
 	static uint32_t last_sensor_ms = 0;
-	static sht40_sample_t sample = {0};
+	static sht40_sample_t climate = {0};
 	static bh1750_sample_t light = {0};
 
 	uint32_t now = HAL_GetTick();
@@ -384,43 +392,64 @@ void sensor_poll(void)
 	if (heater_request)
 	{
 	 heater_request = false;
-	 ui_heater_once(&sample);
+	 ui_heater_once(&climate);
 	}
 
 	if ((now - last_sensor_ms) < 1000)
 		return;
 
 	last_sensor_ms = now;
-	sht40_status_t sht40_rc = sht40_read_normal_sample(&sample);
+	sht40_status_t sht40_rc = sht40_read_normal_sample(&climate);
 	bh1750_status_t bh1750_rc = bh1750_read_sample(&light);
 
-	last_sht40_status = sht40_rc;
-	last_bh1750_status = bh1750_rc;
-
-	node_status_t prev = node_status;
-
-	if (sht40_rc == SHT40_OK) sht40_latest_ok = sample;
+	if (sht40_rc == SHT40_OK) sht40_latest_ok = climate;
 	if (bh1750_rc == BH1750_OK) bh1750_latest_ok = light;
 
-	if ((sht40_rc != SHT40_OK) && (bh1750_rc != BH1750_OK))
-	  node_status = NODE_SENSOR_ERROR;
-	else if (sht40_rc != SHT40_OK)
-	  node_status = NODE_SHT40_ERROR;
-	else if (bh1750_rc != BH1750_OK)
-	  node_status = NODE_BH1750_ERROR;
-	else
-	  node_status = NODE_OK;
+	sensor_msg_t msg;
+	msg.climate = sht40_latest_ok;
+	msg.light = bh1750_latest_ok;
+	msg.last_sht40_status = sht40_rc;
+	msg.last_bh1750_status = bh1750_rc;
 
-	if (node_status != NODE_OK && (prev != node_status || ui_page != PAGE_STATUS))
-	  ui_page = PAGE_STATUS;
+	if ((sht40_rc != SHT40_OK) && (bh1750_rc != BH1750_OK))
+	  msg.node_status = NODE_SENSOR_ERROR;
+	else if (sht40_rc != SHT40_OK)
+	  msg.node_status = NODE_SHT40_ERROR;
+	else if (bh1750_rc != BH1750_OK)
+	  msg.node_status = NODE_BH1750_ERROR;
+	else
+	  msg.node_status = NODE_OK;
+
+	sensor_send(&msg);
 }
 
 void ui_poll(void)
 {
 	static uint32_t last_draw_ms = 0;
 	static ui_page_t last_page = PAGE_LIVE_CLIMATE;
+	sensor_msg_t msg;
 
 	uint32_t now = HAL_GetTick();
+
+	if (osMessageQueueGet(sensorQueueHandle, &msg, NULL, 0U) == osOK)
+	{
+		node_status_t prev = ui_latest.node_status;
+		ui_latest = msg;
+
+		if (ui_latest.node_status != NODE_OK &&
+				(prev != ui_latest.node_status || ui_page != PAGE_STATUS))
+			ui_page = PAGE_STATUS;
+
+		if (ui_latest.climate.source == 1U)
+		{
+			char line[48];
+			snprintf(line, sizeof(line),
+					"[heater] %4.1fC %4.1f%%RH\r\n",
+					ui_latest.climate.temp_c,
+					ui_latest.climate.rh_pct);
+			uart_write(line);
+		}
+	}
 
 	led_status_update(now);
 	button_ui_process(now);
@@ -432,7 +461,6 @@ void ui_poll(void)
 		ui_show_page();
 	}
 }
-
 /* USER CODE END 0 */
 
 /**
@@ -472,7 +500,7 @@ int main(void)
   uart_write("\r\nSTM32 plant node boot\r\n");
   ui_show_page();
   i2c_scan();
-  node_status = NODE_OK;
+  ui_latest.node_status = NODE_OK;
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -489,6 +517,10 @@ int main(void)
   /* USER CODE BEGIN RTOS_TIMERS */
   /* start timers, add new ones, ... */
   /* USER CODE END RTOS_TIMERS */
+
+  /* Create the queue(s) */
+  /* creation of sensorQueue */
+  sensorQueueHandle = osMessageQueueNew (1, sizeof(sensor_msg_t), &sensorQueue_attributes);
 
   /* USER CODE BEGIN RTOS_QUEUES */
   /* add queues, ... */
