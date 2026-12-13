@@ -383,11 +383,9 @@ static void button_ui_process(uint32_t now)
 
 void sensor_poll(void)
 {
-	static uint32_t last_sensor_ms = 0;
 	static sht40_sample_t climate = {0};
 	static bh1750_sample_t light = {0};
 
-	uint32_t now = HAL_GetTick();
 
 	if (heater_request)
 	{
@@ -395,10 +393,6 @@ void sensor_poll(void)
 	 ui_heater_once(&climate);
 	}
 
-	if ((now - last_sensor_ms) < 1000)
-		return;
-
-	last_sensor_ms = now;
 	sht40_status_t sht40_rc = sht40_read_normal_sample(&climate);
 	bh1750_status_t bh1750_rc = bh1750_read_sample(&light);
 
@@ -739,11 +733,15 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_pin)
 void StartSensorTask(void *argument)
 {
   /* USER CODE BEGIN 5 */
+
+  uint32_t next = osKernelGetTickCount();
   /* Infinite loop */
   for(;;)
   {
     sensor_poll();
-    osDelay(1);
+    next += 1000U;
+    if (osDelayUntil(next) != osOK) //missed deadline case
+      next = osKernelGetTickCount();
   }
   /* USER CODE END 5 */
 }
