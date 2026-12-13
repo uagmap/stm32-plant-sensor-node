@@ -166,9 +166,22 @@ static void register_led_off(void)
 	GPIOA->BSRR = (1U << (LED_PIN + 16U));
 }
 
+static uint32_t heater_led_start_ms = 0; //HAL tick when the last heater result arrived (UI task only)
+static bool heater_led_active = false;   //true for HEATER_LED_MS after that
+
 static void led_status_update(uint32_t now)
 {
-	switch(ui_latest.node_status)
+	node_status_t status = ui_latest.node_status;
+
+	if (heater_led_active)
+	{
+		if ((now - heater_led_start_ms) < HEATER_LED_MS)
+			status = NODE_HEATER; //shown instead of the real status; ui_latest itself is untouched
+		else
+			heater_led_active = false;
+	}
+
+	switch(status)
 	{
 	case NODE_BOOT:
 		register_led_on();
@@ -222,6 +235,16 @@ static void led_status_update(uint32_t now)
 	{
 		//5Hz blinking
 		if ((now % 200U) < 100U)
+			register_led_on();
+		else
+			register_led_off();
+		break;
+	}
+
+	case NODE_HEATER:
+	{
+		//10Hz fast blinking: 50 ms on, 50 ms off, counted from the moment the result arrived
+		if (((now - heater_led_start_ms) % 100U) < 50U)
 			register_led_on();
 		else
 			register_led_off();
@@ -427,15 +450,12 @@ void ui_poll(void)
 
 	if (osMessageQueueGet(sensorQueueHandle, &msg, NULL, 0U) == osOK)
 	{
-		node_status_t prev = ui_latest.node_status;
 		ui_latest = msg;
-
-		if (ui_latest.node_status != NODE_OK &&
-				(prev != ui_latest.node_status || ui_page != PAGE_STATUS))
-			ui_page = PAGE_STATUS;
 
 		if (ui_latest.climate.source == 1U)
 		{
+			heater_led_start_ms = now;                 //start the NODE_HEATER blinks
+			heater_led_active = true;
 			char line[48];
 			snprintf(line, sizeof(line),
 					"[heater] %4.1fC %4.1f%%RH\r\n",
