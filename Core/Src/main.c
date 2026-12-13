@@ -27,6 +27,8 @@
 #include <string.h>
 #include "sht40.h"
 #include "bh1750.h"
+#include "oled.h"
+#include "i2c_bus.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -38,15 +40,13 @@ typedef enum
 	NODE_SHT40_ERROR,
 	NODE_BH1750_ERROR,
 	NODE_SENSOR_ERROR, //more than one sensor
-	NODE_LOG_ERROR
+	NODE_LOG_ERROR,
+	NODE_HEATER //UI only, never sent by the sensor task: shown on the LED for HEATER_LED_MS after a heater run
 } node_status_t;
 
 typedef enum
 {
-	PAGE_LIVE_CLIMATE = 0,
-	PAGE_LIVE_AIR,
-	PAGE_LIVE_SOIL,
-	PAGE_STATUS,
+	PAGE_DASHBOARD = 0,
 	PAGE_MAINTENANCE
 } ui_page_t;
 
@@ -66,7 +66,8 @@ typedef struct
 #define BUTTON_PIN 13U
 #define BUTTON_DEBOUNCE_MS 50U
 #define BUTTON_LONG_MS 800U
-#define UI_PAGE_COUNT 5U
+#define UI_PAGE_COUNT 2U
+#define HEATER_LED_MS 600U //6 fast blinks (10 Hz) after a heater run
 
 /* USER CODE END PD */
 
@@ -91,7 +92,7 @@ const osThreadAttr_t sensorTask_attributes = {
 osThreadId_t uiTaskHandle;
 const osThreadAttr_t uiTask_attributes = {
   .name = "uiTask",
-  .stack_size = 256 * 4,
+  .stack_size = 512 * 4,
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* Definitions for sensorQueue */
@@ -100,7 +101,7 @@ const osMessageQueueAttr_t sensorQueue_attributes = {
   .name = "sensorQueue"
 };
 /* USER CODE BEGIN PV */
-static ui_page_t ui_page = PAGE_LIVE_CLIMATE;
+static ui_page_t ui_page = PAGE_DASHBOARD;
 static sht40_sample_t sht40_latest_ok = {0};
 static bh1750_sample_t bh1750_latest_ok = {0};
 
@@ -293,58 +294,64 @@ static bool button_is_pressed(void)
 	return (GPIOC->IDR & (1U << BUTTON_PIN)) == 0U;
 }
 
+static void dashboard_status(char *dst, size_t n)
+{
+	switch(ui_latest.node_status)
+	{
+	case NODE_OK:
+		snprintf(dst, n, "OK");
+		break;
+	case NODE_SHT40_ERROR:
+			snprintf(dst, n, "SHT40 %s", sht40_status_str(ui_latest.last_sht40_status));
+			break;
+	case NODE_BH1750_ERROR:
+			snprintf(dst, n, "BH1750 %s", bh1750_status_str(ui_latest.last_bh1750_status));
+			break;
+	case NODE_SENSOR_ERROR:
+			snprintf(dst, n, "MULTI"); //many sensors failure
+			break;
+	case NODE_LOG_ERROR:
+			snprintf(dst, n, "LOG");
+			break;
+	default:
+			snprintf(dst, n, "BOOT");
+			break;
+	}
+}
+
 static void ui_show_page(void)
 {
-	char title[20];
-	char data[20];
+	char line[22];
 
-	switch(ui_page)
+	oled_clear();
+
+	if (ui_page == PAGE_MAINTENANCE)
 	{
-	case PAGE_LIVE_CLIMATE:
-		snprintf(title, sizeof(title), "LIVE CLIMATE");
-		snprintf(data, sizeof(data), "%4.1fC   %4.1f%%RH",
-				ui_latest.climate.temp_c, ui_latest.climate.rh_pct);
-		break;
+		oled_text(0, 0, "MAINT");
+		oled_text(0, 16, "HOLD = HEATER"); //row 16 = page 2, leaving page 1 blank under the title
+	}
+	else
+	{
+		//two columns: left x = 0, right x = 68. A 2x value of 5 characters is 60 px, so the right one ends at the edge.
+		oled_text(0, 0, "TEMP");                              //page 0
+		oled_text(68, 0, "RH");
+		snprintf(line, sizeof(line), "%.1fC", ui_latest.climate.temp_c);
+		oled_text2x(0, 8, line);                              //pages 1 and 2
+		snprintf(line, sizeof(line), "%.1f%%", ui_latest.climate.rh_pct);
+		oled_text2x(68, 8, line);
 
-	case PAGE_LIVE_AIR:
-		snprintf(title, sizeof(title), "LIVE AIR");
-		snprintf(data, sizeof(data), "Lx %4.1f  CO2 --", ui_latest.light.lux);
-		break;
+		oled_text(0, 24, "LUX");                             //page 3
+		oled_text(68, 24, "CO2");
+		snprintf(line, sizeof(line), "%.0f", ui_latest.light.lux);
+		oled_text2x(0, 32, line);                             //pages 4 and 5
+		oled_text2x(68, 32, "--");                            //placeholder until the SCD40 driver
 
-	case PAGE_LIVE_SOIL:
-		snprintf(title, sizeof(title), "LIVE SOIL");
-		snprintf(data, sizeof(data), "Soil --");
-		break;
-
-	case PAGE_STATUS:
-		snprintf(title, sizeof(title), "STATUS");
-		if (ui_latest.node_status == NODE_OK)
-			snprintf(data, sizeof(data), "OK");
-		else if (ui_latest.node_status == NODE_SHT40_ERROR)
-			snprintf(data, sizeof(data), "SHT40 ERR %-3s",
-					sht40_status_str(ui_latest.last_sht40_status));
-		else if (ui_latest.node_status == NODE_BH1750_ERROR)
-				snprintf(data, sizeof(data), "BH1750 ERR %-3s",
-						bh1750_status_str(ui_latest.last_bh1750_status));
-		else if (ui_latest.node_status == NODE_SENSOR_ERROR)
-			snprintf(data, sizeof(data), "ERR MULTI SENSOR");
-		else if (ui_latest.node_status == NODE_LOG_ERROR)
-			snprintf(data, sizeof(data), "ERR LOG");
-		else
-			snprintf(data, sizeof(data), "BOOT");
-		break;
-
-	case PAGE_MAINTENANCE:
-	default:
-		snprintf(title, sizeof(title), "MAINT");
-		snprintf(data, sizeof(data), "Hold=heater");
-		break;
+		oled_text(0, 48, "SOIL --");                          //page 6, placeholder until the soil ADC
+		dashboard_status(line, sizeof(line));
+		oled_text(0, 56, line);                               //page 7
 	}
 
-	uart_write(title);
-	uart_write("\r\n");
-	uart_write(data);
-	uart_write("\r\n");
+	oled_flush();
 }
 
 static void ui_short_press(void)
@@ -443,7 +450,7 @@ void sensor_poll(void)
 void ui_poll(void)
 {
 	static uint32_t last_draw_ms = 0;
-	static ui_page_t last_page = PAGE_LIVE_CLIMATE;
+	static ui_page_t last_page = PAGE_MAINTENANCE;
 	sensor_msg_t msg;
 
 	uint32_t now = HAL_GetTick();
@@ -512,7 +519,6 @@ int main(void)
   register_led_init();
   register_led_on();
   uart_write("\r\nSTM32 plant node boot\r\n");
-  ui_show_page();
   i2c_scan();
   ui_latest.node_status = NODE_OK;
   /* USER CODE END 2 */
@@ -522,6 +528,7 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_MUTEX */
   /* add mutexes, ... */
+  i2c_bus_init();
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
@@ -776,6 +783,7 @@ void StartSensorTask(void *argument)
 void StartUiTask(void *argument)
 {
   /* USER CODE BEGIN StartUiTask */
+  oled_init();
   /* Infinite loop */
   for(;;)
   {

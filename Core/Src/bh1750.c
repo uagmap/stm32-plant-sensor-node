@@ -9,6 +9,7 @@
 #include "main.h"
 #include "bh1750.h"
 #include "cmsis_os.h"
+#include "i2c_bus.h"
 
 extern I2C_HandleTypeDef hi2c1;
 
@@ -30,18 +31,27 @@ const char *bh1750_status_str(bh1750_status_t status)
 static bh1750_status_t bh1750_measure(uint8_t cmd, uint32_t wait_ms, float *lux)
 {
 	uint8_t data[2]; //data package: [lux][lux], no crc
+	HAL_StatusTypeDef hal;
 
 	if (lux == NULL)
 		return BH1750_ERR_PARAM;
 
-	if (HAL_I2C_Master_Transmit(&hi2c1, (uint16_t)(BH1750_ADDR << 1), &cmd, 1, 100) != HAL_OK)
+	i2c_bus_lock();
+	hal = HAL_I2C_Master_Transmit(&hi2c1, (uint16_t)(BH1750_ADDR << 1), &cmd, 1, 100);
+	i2c_bus_unlock();
+
+	if (hal != HAL_OK)
 		{
 			return BH1750_ERR_I2C;
 		}
 
 	osDelay(wait_ms);
 
-	if (HAL_I2C_Master_Receive(&hi2c1, (uint16_t)(BH1750_ADDR << 1), data, 2, 100) != HAL_OK)
+	i2c_bus_lock();
+	hal = HAL_I2C_Master_Receive(&hi2c1, (uint16_t)(BH1750_ADDR << 1), data, 2, 100);
+	i2c_bus_unlock();
+
+	if (hal != HAL_OK)
 		{
 			return BH1750_ERR_I2C;
 		}

@@ -7,6 +7,7 @@
 
 #include "main.h"
 #include "sht40.h"
+#include "i2c_bus.h"
 
 extern I2C_HandleTypeDef hi2c1;
 
@@ -54,8 +55,13 @@ const char *sht40_status_str(sht40_status_t status)
 static sht40_status_t sht40_measure(uint8_t cmd, uint32_t wait_ms, float *temp_c, float *rh_pct)
 {
 	uint8_t data[6]; //data package: [t][t][t_crc][rh][rh][rh_crc]
+	HAL_StatusTypeDef hal;
 
-	if (HAL_I2C_Master_Transmit(&hi2c1, (uint16_t)(SHT40_ADDR << 1), &cmd, 1, 100) != HAL_OK)
+	i2c_bus_lock();
+	hal = HAL_I2C_Master_Transmit(&hi2c1, (uint16_t)(SHT40_ADDR << 1), &cmd, 1, 100);
+	i2c_bus_unlock();
+
+	if (hal != HAL_OK)
 	{
 		return SHT40_ERR_I2C;
 	}
@@ -65,7 +71,11 @@ static sht40_status_t sht40_measure(uint8_t cmd, uint32_t wait_ms, float *temp_c
 	{
 	}
 
-	if (HAL_I2C_Master_Receive(&hi2c1, (uint16_t)(SHT40_ADDR << 1), data, 6, 100) != HAL_OK)
+	i2c_bus_lock();
+	hal = HAL_I2C_Master_Receive(&hi2c1, (uint16_t)(SHT40_ADDR << 1), data, 6, 100);
+	i2c_bus_unlock();
+
+	if (hal != HAL_OK)
 	{
 		return SHT40_ERR_I2C;
 	}

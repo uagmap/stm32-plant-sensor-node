@@ -1,7 +1,7 @@
 # STM32 Plant Environment Sensor Node
 
 Learning FreeRTOS by building a small plant/environment node on **Nucleo-F411RE**.
-Two tasks: one owns I2C (SHT40 + BH1750) and puts a snapshot on a queue; the other owns the button, LED, and UART pages (stand-in for a 1602).
+Two tasks: one owns the sensors and puts a snapshot on a queue; the other owns the button, LED, and UART pages. The product face will be a 128×64 I2C OLED on that same bus.
 
 ## Pinout
 
@@ -58,4 +58,4 @@ Heater readings are not ambient-accurate while the sensor is hot.
 
 ## Next
 
-Run the 1 Hz sampler on `osDelayUntil` (a period) instead of waking every millisecond to ask whether a second has passed. The queue already moves the data; this is the kernel API for “wake me at this rate.”
+Draw the 128×64 I2C OLED from the UI task. That task and the sensor task will share I2C1, so each transaction takes a mutex. The 1 Hz sampler already sleeps with `osDelayUntil`.
